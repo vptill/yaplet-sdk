@@ -10,6 +10,9 @@ export default class StreamedEvent {
 	eventArray = [];
 	streamedEventArray = [];
 	eventMaxLength = 500;
+	// Running total of custom events (everything except sessionStart / pageView / rageClick)
+	// for this page load; session replays count them per part as a difference of two readings.
+	customEventTotal = 0;
 	errorCount = 0;
 	streamingEvents = false;
 	lastUrl = undefined;
@@ -340,6 +343,10 @@ export default class StreamedEvent {
 		}
 		this.eventArray.push(log);
 		this.streamedEventArray.push(log);
+
+		if (name && ["sessionStart", "pageView", "rageClick"].indexOf(name) === -1) {
+			this.customEventTotal++;
+		}
 
 		// Check max size of event log
 		if (this.eventArray.length > this.eventMaxLength) {

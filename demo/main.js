@@ -50,7 +50,7 @@ if (overrideWidget && overrideVisitorId && overrideToken) {
 
 Yaplet.setLanguage("en");
 Yaplet.setFrameUrl("http://localhost:5173");
-Yaplet.setApiUrl("http://localhost:3000/api"); // main tree (regular) — parallel tree = :3001 + frame :5174
+Yaplet.setApiUrl(params.get("yaplet_api") || "http://localhost:3000/api"); // main tree (regular) — parallel tree = :3001 + frame :5174
 //Yaplet.setBannerUrl("http://localhost:5173");
 Yaplet.setAdminUrl("http://localhost:3000"); // main tree (regular) — parallel tree = :3001
 

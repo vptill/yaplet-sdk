@@ -1,11 +1,19 @@
 import ConsoleLogManager from "./ConsoleLogManager";
-import NetworkIntercepter from "./NetworkIntercepter";
+import FrameManager from "./FrameManager";
 import Session from "./Session";
 import StreamedEvent from "./StreamedEvent";
 import ModuleRegistry from "./ModuleRegistry";
+import ReplaySignals from "./ReplaySignals";
 import { evaluatePageRules } from "./RuleEvaluator";
 
 const FLUSH_INTERVAL_MS = 60000;
+const UPLOAD_RETRY_DELAY_MS = 5000;
+const JSON_CONTENT_TYPE = "application/json;charset=UTF-8";
+const GZIP_CONTENT_TYPE = "application/gzip";
+// Real actions only. No "scroll": a page scrolls itself (a chat list jumping to a new
+// message), which kept untouched tabs "busy". A mousemove counts only when the pointer moved.
+const ACTIVITY_EVENTS = ["mousemove", "mousedown", "click", "keydown", "wheel", "touchstart"];
+const ACTIVITY_LISTENER_OPTIONS = { capture: true, passive: true };
 const RAGE_CLICK_WINDOW_MS = 1200;
 const RAGE_CLICK_THRESHOLD = 3;
 const RAGE_CLICK_GRID_SIZE = 40;
@@ -13,6 +21,8 @@ const MAX_URL_HISTORY = 20;
 const JOURNEY_STATE_KEY = "yaplet-replay-journey";
 const JOURNEY_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const IDLE_THRESHOLD_MS = 30000;
+// Stand-in for requestAnimationFrame when the page is not being painted (it never fires then).
+const WAKE_FALLBACK_MS = 100;
 
 function generateId() {
 	if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -49,6 +59,21 @@ export default class ReplayManager {
 	idleMs = 0;
 	lastIdleCheck = 0;
 	lastUserActivity = 0;
+	// Recorder sleep: while asleep nothing is recorded or uploaded. It sleeps when the tab is
+	// hidden, when the page is left, and at a minute mark after 30 s without any action (unless
+	// the widget is open); the next action, or the tab being shown, wakes it with a fresh page copy.
+	sleeping = false;
+	// A wake asked for by an action runs after the next paint (see scheduleWake); the token
+	// lets stop / pause / sleep cancel one that is still waiting.
+	wakeScheduled = false;
+	wakeToken = 0;
+	partHadAction = false;
+	firstPartSent = false; // per page load: the page's first part is always sent
+	failedUploads = 0; // parts finally lost since the last report, sent with the next part
+	consoleErrorBase = 0;
+	customEventBase = 0;
+	lastPointerX = null;
+	lastPointerY = null;
 
 	static instance;
 	static getInstance() {
@@ -95,34 +120,178 @@ export default class ReplayManager {
 
 		this.running = true;
 		this.paused = false;
+		this.sleeping = false;
 		this.lastIdleCheck = Date.now();
 		this.lastUserActivity = Date.now();
 		this.idleMs = 0;
 		this.ensureJourneyState();
 		this.trackCurrentUrl();
 
-		const ReplayRecorder = ModuleRegistry.get("ReplayRecorder");
-		if (ReplayRecorder) {
-			ReplayRecorder.getInstance().start();
+		ReplaySignals.getInstance().install();
+		if (document.visibilityState === "hidden") {
+			// Opened in a background tab: start asleep, wake when the tab is first shown.
+			this.sleeping = true;
+		} else {
+			this.startRecording();
 		}
 
 		this.flushInterval = setInterval(() => {
-			this.flushReplay("interval");
+			this.onTick();
 		}, FLUSH_INTERVAL_MS);
 
 		this.startUrlMonitoring();
+		this.addListeners();
+	}
 
+	addListeners() {
 		document.addEventListener("visibilitychange", this.boundVisibilityHandler);
 		window.addEventListener("pagehide", this.boundPageHideHandler);
 		window.addEventListener("beforeunload", this.boundBeforeUnloadHandler);
 		document.addEventListener("click", this.boundClickHandler, true);
 
-		const activityOpts = { capture: true, passive: true };
-		document.addEventListener("mousemove", this.boundUserActivityHandler, activityOpts);
-		document.addEventListener("keydown", this.boundUserActivityHandler, activityOpts);
-		document.addEventListener("click", this.boundUserActivityHandler, activityOpts);
-		window.addEventListener("scroll", this.boundUserActivityHandler, activityOpts);
-		document.addEventListener("touchstart", this.boundUserActivityHandler, activityOpts);
+		for (let i = 0; i < ACTIVITY_EVENTS.length; i++) {
+			document.addEventListener(ACTIVITY_EVENTS[i], this.boundUserActivityHandler, ACTIVITY_LISTENER_OPTIONS);
+		}
+	}
+
+	removeListeners() {
+		document.removeEventListener("visibilitychange", this.boundVisibilityHandler);
+		window.removeEventListener("pagehide", this.boundPageHideHandler);
+		window.removeEventListener("beforeunload", this.boundBeforeUnloadHandler);
+		document.removeEventListener("click", this.boundClickHandler, true);
+
+		for (let i = 0; i < ACTIVITY_EVENTS.length; i++) {
+			document.removeEventListener(ACTIVITY_EVENTS[i], this.boundUserActivityHandler, ACTIVITY_LISTENER_OPTIONS);
+		}
+	}
+
+	/**
+	 * Starts the recorder (a fresh full page copy) and a new part.
+	 */
+	startRecording() {
+		const ReplayRecorder = ModuleRegistry.get("ReplayRecorder");
+		if (ReplayRecorder) {
+			ReplayRecorder.getInstance().start();
+		}
+		this.beginPart();
+		ReplaySignals.getInstance().setCounting(true);
+	}
+
+	/**
+	 * Resets everything counted per part. The part's counts are differences against the
+	 * page-wide totals read here.
+	 */
+	beginPart() {
+		this.partHadAction = false;
+		this.rageClickBuckets = new Map();
+		this.rageClicks = 0;
+		ReplaySignals.getInstance().take();
+		this.consoleErrorBase = ConsoleLogManager.getInstance().errorCount;
+		this.customEventBase = StreamedEvent.getInstance().customEventTotal;
+	}
+
+	/**
+	 * Stops recording until the next action or until the tab is shown. Callers send (or
+	 * drop) the current part first with flushReplay().
+	 */
+	sleep() {
+		this.cancelScheduledWake();
+		if (!this.running || this.sleeping) {
+			return;
+		}
+		this.sleeping = true;
+
+		const ReplayRecorder = ModuleRegistry.get("ReplayRecorder");
+		if (ReplayRecorder) {
+			ReplayRecorder.getInstance().stop();
+		}
+		ReplaySignals.getInstance().setCounting(false);
+	}
+
+	/**
+	 * Starts recording again after sleep, with a fresh page copy. lastUserActivity is left
+	 * alone: a tab shown again with nobody touching it goes back to sleep at the next minute
+	 * mark, and that part is dropped.
+	 */
+	wake() {
+		this.sleeping = false;
+		this.lastIdleCheck = Date.now();
+		this.urlHistory = this.lastTrackedUrl ? [this.lastTrackedUrl] : [];
+		this.startRecording();
+	}
+
+	/**
+	 * Wakes the recorder after the next paint instead of inside the visitor's action: the fresh
+	 * page copy is built synchronously (tens to hundreds of ms on heavy pages), and the tap or
+	 * key that woke it would otherwise wait for it before the page could answer. Several actions
+	 * schedule one wake. requestAnimationFrame does not run while a page is not being painted
+	 * (a background tab), so a short timer stands in for it there; whichever comes first wins.
+	 */
+	scheduleWake() {
+		if (this.wakeScheduled) {
+			return;
+		}
+		this.wakeScheduled = true;
+		const token = ++this.wakeToken;
+
+		const run = () => {
+			if (token !== this.wakeToken) {
+				return; // cancelled, or already run
+			}
+			this.wakeToken++;
+			this.wakeScheduled = false;
+			try {
+				if (!this.sleeping || !this.running || this.paused || document.visibilityState === "hidden") {
+					return;
+				}
+				this.wake();
+				// The waking action belongs to the new part.
+				this.partHadAction = true;
+			} catch (error) {}
+		};
+
+		let afterPaint = false;
+		const onPaint = () => {
+			if (afterPaint) {
+				return;
+			}
+			afterPaint = true;
+			setTimeout(run, 0);
+		};
+		try {
+			if (typeof requestAnimationFrame === "function") {
+				requestAnimationFrame(onPaint);
+			}
+		} catch (error) {}
+		setTimeout(onPaint, WAKE_FALLBACK_MS);
+	}
+
+	cancelScheduledWake() {
+		this.wakeScheduled = false;
+		this.wakeToken++;
+	}
+
+	/**
+	 * Minute mark: after 30 s without any action (and the widget closed — typing inside the
+	 * widget's frame never reaches the page) send what is there and sleep; otherwise the
+	 * usual minute upload.
+	 */
+	onTick() {
+		if (this.sleeping) {
+			return;
+		}
+
+		let widgetOpen = false;
+		try {
+			widgetOpen = FrameManager.getInstance().isOpened();
+		} catch (error) {}
+
+		if (Date.now() - this.lastUserActivity >= IDLE_THRESHOLD_MS && !widgetOpen) {
+			this.flushReplay("idle");
+			this.sleep();
+		} else {
+			this.flushReplay("interval");
+		}
 	}
 
 	startUrlMonitoring() {
@@ -141,8 +310,12 @@ export default class ReplayManager {
 	}
 
 	stop() {
+		this.cancelScheduledWake();
 		this.running = false;
 		this.paused = false;
+		this.sleeping = false;
+		this.partHadAction = false;
+		ReplaySignals.getInstance().setCounting(false);
 
 		const ReplayRecorder = ModuleRegistry.get("ReplayRecorder");
 		if (ReplayRecorder) {
@@ -155,18 +328,7 @@ export default class ReplayManager {
 		}
 
 		this.stopUrlMonitoring();
-
-		document.removeEventListener("visibilitychange", this.boundVisibilityHandler);
-		window.removeEventListener("pagehide", this.boundPageHideHandler);
-		window.removeEventListener("beforeunload", this.boundBeforeUnloadHandler);
-		document.removeEventListener("click", this.boundClickHandler, true);
-
-		const activityOpts = { capture: true, passive: true };
-		document.removeEventListener("mousemove", this.boundUserActivityHandler, activityOpts);
-		document.removeEventListener("keydown", this.boundUserActivityHandler, activityOpts);
-		document.removeEventListener("click", this.boundUserActivityHandler, activityOpts);
-		window.removeEventListener("scroll", this.boundUserActivityHandler, activityOpts);
-		document.removeEventListener("touchstart", this.boundUserActivityHandler, activityOpts);
+		this.removeListeners();
 
 		this.rageClickBuckets = new Map();
 		this.rageClicks = 0;
@@ -188,6 +350,7 @@ export default class ReplayManager {
 	pause() {
 		if (!this.running || this.paused) return;
 
+		this.cancelScheduledWake();
 		this.flushReplay("pause");
 
 		const ReplayRecorder = ModuleRegistry.get("ReplayRecorder");
@@ -197,23 +360,15 @@ export default class ReplayManager {
 
 		this.paused = true;
 		this.running = false;
+		this.sleeping = false;
+		ReplaySignals.getInstance().setCounting(false);
 
 		if (this.flushInterval) {
 			clearInterval(this.flushInterval);
 			this.flushInterval = null;
 		}
 
-		document.removeEventListener("visibilitychange", this.boundVisibilityHandler);
-		window.removeEventListener("pagehide", this.boundPageHideHandler);
-		window.removeEventListener("beforeunload", this.boundBeforeUnloadHandler);
-		document.removeEventListener("click", this.boundClickHandler, true);
-
-		const activityOpts = { capture: true, passive: true };
-		document.removeEventListener("mousemove", this.boundUserActivityHandler, activityOpts);
-		document.removeEventListener("keydown", this.boundUserActivityHandler, activityOpts);
-		document.removeEventListener("click", this.boundUserActivityHandler, activityOpts);
-		window.removeEventListener("scroll", this.boundUserActivityHandler, activityOpts);
-		document.removeEventListener("touchstart", this.boundUserActivityHandler, activityOpts);
+		this.removeListeners();
 
 		// Persist journey state with paused flag so we can resume
 		this.persistJourneyState(true);
@@ -239,30 +394,23 @@ export default class ReplayManager {
 
 		this.paused = false;
 		this.running = true;
+		this.sleeping = false;
 		this.lastIdleCheck = Date.now();
 		this.lastUserActivity = Date.now();
 		this.idleMs = 0;
 
-		const ReplayRecorder = ModuleRegistry.get("ReplayRecorder");
-		if (ReplayRecorder) {
-			ReplayRecorder.getInstance().start();
+		ReplaySignals.getInstance().install();
+		if (document.visibilityState === "hidden") {
+			this.sleeping = true;
+		} else {
+			this.startRecording();
 		}
 
 		this.flushInterval = setInterval(() => {
-			this.flushReplay("interval");
+			this.onTick();
 		}, FLUSH_INTERVAL_MS);
 
-		document.addEventListener("visibilitychange", this.boundVisibilityHandler);
-		window.addEventListener("pagehide", this.boundPageHideHandler);
-		window.addEventListener("beforeunload", this.boundBeforeUnloadHandler);
-		document.addEventListener("click", this.boundClickHandler, true);
-
-		const activityOpts = { capture: true, passive: true };
-		document.addEventListener("mousemove", this.boundUserActivityHandler, activityOpts);
-		document.addEventListener("keydown", this.boundUserActivityHandler, activityOpts);
-		document.addEventListener("click", this.boundUserActivityHandler, activityOpts);
-		window.addEventListener("scroll", this.boundUserActivityHandler, activityOpts);
-		document.addEventListener("touchstart", this.boundUserActivityHandler, activityOpts);
+		this.addListeners();
 
 		this.persistJourneyState(false);
 	}
@@ -335,15 +483,20 @@ export default class ReplayManager {
 	handleVisibilityChange() {
 		if (document.visibilityState === "hidden") {
 			this.flushReplay("visibility_hidden");
+			this.sleep();
+		} else if (this.running && !this.paused && this.sleeping) {
+			this.wake();
 		}
 	}
 
 	handlePageHide() {
 		this.flushReplay("page_hide");
+		this.sleep();
 	}
 
 	handleBeforeUnload() {
 		this.flushReplay("before_unload");
+		this.sleep();
 	}
 
 	handleClick(event) {
@@ -373,8 +526,30 @@ export default class ReplayManager {
 		} catch (error) {}
 	}
 
-	handleUserActivity() {
-		this.lastUserActivity = Date.now();
+	handleUserActivity(event) {
+		try {
+			// A person's actions only: events fired by page code (element.click(), a dispatched
+			// key) neither keep the recorder awake nor mark a part as acted in.
+			if (event && event.isTrusted === false) {
+				return;
+			}
+			if (event && event.type === "mousemove") {
+				// Browsers fire mousemove without movement (content scrolling under a still
+				// pointer); only a real change of position counts.
+				if (event.clientX === this.lastPointerX && event.clientY === this.lastPointerY) {
+					return;
+				}
+				this.lastPointerX = event.clientX;
+				this.lastPointerY = event.clientY;
+			}
+
+			this.lastUserActivity = Date.now();
+			this.partHadAction = true;
+
+			if (this.sleeping && this.running && !this.paused && document.visibilityState !== "hidden") {
+				this.scheduleWake();
+			}
+		} catch (error) {}
 	}
 
 	trackCurrentUrl() {
@@ -419,7 +594,8 @@ export default class ReplayManager {
 	 * Increments idleMs when no user interaction for > IDLE_THRESHOLD_MS.
 	 */
 	trackIdle() {
-		if (!this.running || this.paused) return;
+		// No idle time is added for stretches no part covers.
+		if (!this.running || this.paused || this.sleeping) return;
 
 		try {
 			const now = Date.now();
@@ -433,8 +609,17 @@ export default class ReplayManager {
 		} catch (error) {}
 	}
 
+	/**
+	 * Sends the current part.
+	 * - "interval" (minute mark): sent once it has 20+ events, then recording goes on with a
+	 *   new part.
+	 * - every other reason (idle, visibility_hidden, page_hide, before_unload, pause): the
+	 *   caller sleeps or pauses right after, so nothing restarts here. The part is sent if
+	 *   someone did something in it or it is the page's first part (so every page load keeps
+	 *   at least one copy); otherwise it is dropped.
+	 */
 	flushReplay(reason = "manual") {
-		if (!this.running || !this.enabled) {
+		if (!this.running || !this.enabled || this.sleeping) {
 			return;
 		}
 
@@ -447,15 +632,25 @@ export default class ReplayManager {
 		const replayData = recorder.getReplayData();
 		const events = replayData?.events || [];
 
-		if (!events || events.length < 20) {
+		if (reason === "interval") {
+			if (!events || events.length < 20) {
+				return;
+			}
+
+			this.sendReplay(replayData, reason);
+			recorder.start();
+			this.beginPart();
+			this.urlHistory = this.lastTrackedUrl ? [this.lastTrackedUrl] : [];
 			return;
 		}
 
-		this.sendReplay(replayData, reason);
-		recorder.start();
-		this.rageClickBuckets = new Map();
-		this.rageClicks = 0;
-		this.urlHistory = this.lastTrackedUrl ? [this.lastTrackedUrl] : [];
+		if (events && events.length > 0 && (this.partHadAction || !this.firstPartSent)) {
+			this.sendReplay(replayData, reason);
+			this.urlHistory = this.lastTrackedUrl ? [this.lastTrackedUrl] : [];
+		} else {
+			// Dropped: its idle time must not be added to the next part.
+			this.idleMs = 0;
+		}
 	}
 
 	buildSignalSummary(replayData) {
@@ -472,12 +667,15 @@ export default class ReplayManager {
 			if (ev.data.source === 3) scrollCount++;
 		}
 
-		const streamedEvents = StreamedEvent.getInstance().getEventArray() || [];
-		const consoleLogs = ConsoleLogManager.getInstance().getLogs() || [];
-		const networkRequests = NetworkIntercepter.getInstance().getRequests() || [];
-		const consoleErrors = consoleLogs.filter((log) => log?.priority === "ERROR").length;
-		const networkErrors = networkRequests.filter((request) => request?.success === false).length;
-		const customEventCount = streamedEvents.filter((ev) => ev?.name && !["sessionStart", "pageView", "rageClick"].includes(ev.name)).length;
+		// Per part: the page-wide running totals minus their reading at the part's start,
+		// plus what ReplaySignals counted during the part.
+		const signals = ReplaySignals.getInstance().take();
+		const consoleErrorTotal = ConsoleLogManager.getInstance().errorCount;
+		const customEventTotal = StreamedEvent.getInstance().customEventTotal;
+		const consoleErrors = signals.scriptErrors + Math.max(0, consoleErrorTotal - this.consoleErrorBase);
+		const customEventCount = Math.max(0, customEventTotal - this.customEventBase);
+		this.consoleErrorBase = consoleErrorTotal;
+		this.customEventBase = customEventTotal;
 
 		return {
 			rageClicks: this.rageClicks,
@@ -485,7 +683,7 @@ export default class ReplayManager {
 			inputCount,
 			scrollCount,
 			consoleErrors,
-			networkErrors,
+			networkErrors: signals.failedRequests,
 			customEventCount,
 		};
 	}
@@ -500,44 +698,131 @@ export default class ReplayManager {
 			const clientReplayId = generateId();
 			const nextSegmentIndex = this.journeySegmentIndex + 1;
 
-			const http = new XMLHttpRequest();
-			http.open("POST", Session.getInstance().apiUrl + "/sdk/replays");
-			http.setRequestHeader("Content-Type", "application/json;charset=UTF-8");
-			Session.getInstance().injectSession(http);
+			// Lost parts are reported once, with the next part that is sent.
+			const reported = this.failedUploads;
+			const signalSummary = this.buildSignalSummary(replayData);
+			signalSummary.failedUploads = reported;
 
-			// Handle server response
-			http.onload = () => {
-				try {
-					const response = JSON.parse(http.responseText);
-					if (response?.skipped) {
-						if (response.reason === "rules_not_matched" || response.reason === "ceiling_reached") {
-							this.stop();
-						}
-					}
-				} catch (e) {}
-			};
+			const text = JSON.stringify({
+				clientReplayId,
+				webReplay: replayData,
+				reason,
+				urlHistory: this.urlHistory,
+				sessionJourneyId: this.journeyId,
+				segmentIndex: nextSegmentIndex,
+				previousReplayId: this.previousReplayId,
+				navigationType: this.navigationType,
+				journeyStartedAt: this.journeyStartedAt,
+				signalSummary,
+				idleMs: this.idleMs,
+			});
 
-			http.send(
-				JSON.stringify({
-					clientReplayId,
-					webReplay: replayData,
-					reason,
-					urlHistory: this.urlHistory,
-					sessionJourneyId: this.journeyId,
-					segmentIndex: nextSegmentIndex,
-					previousReplayId: this.previousReplayId,
-					navigationType: this.navigationType,
-					journeyStartedAt: this.journeyStartedAt,
-					signalSummary: this.buildSignalSummary(replayData),
-					idleMs: this.idleMs,
-				}),
-			);
-
+			// The part number advances whatever happens to the upload: a lost part shows as a
+			// missing number in the visit.
+			this.failedUploads = 0;
+			this.firstPartSent = true;
 			this.journeySegmentIndex = nextSegmentIndex;
 			this.previousReplayId = clientReplayId;
 			this.idleMs = 0;
 			this.persistJourneyState(false);
+
+			// Leaving the page: plain and at once — a closing page does not wait for packing.
+			const leaving = reason === "page_hide" || reason === "before_unload";
+			if (leaving || typeof CompressionStream !== "function") {
+				this.postPart(text, JSON_CONTENT_TYPE, reported, 0, leaving);
+				return;
+			}
+
+			this.packAndPost(text, reported);
 		} catch (error) {}
+	}
+
+	/**
+	 * Sends the part gzipped (the same JSON text, packed in the browser). If packing fails,
+	 * the plain text goes instead.
+	 */
+	packAndPost(text, reported) {
+		let packing;
+		try {
+			packing = new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).blob();
+		} catch (error) {
+			this.postPart(text, JSON_CONTENT_TYPE, reported, 0, false);
+			return;
+		}
+
+		packing.then(
+			(blob) => {
+				this.postPart(blob, GZIP_CONTENT_TYPE, reported, 0, false);
+			},
+			() => {
+				this.postPart(text, JSON_CONTENT_TYPE, reported, 0, false);
+			},
+		);
+	}
+
+	/**
+	 * Uploads one part and checks the answer. Stored ("ok") or deliberately not stored
+	 * ("skipped") is success. No answer, a server error or "busy" (503) is retried once,
+	 * 5 s later, with the same body (same clientReplayId and segmentIndex — the server's
+	 * upsert makes a duplicate harmless); never when leaving the page, and never for 429,
+	 * 413, 400, 401 or 404. A part finally lost is added to failedUploads, together with
+	 * the earlier losses it was carrying (`reported`).
+	 */
+	postPart(payload, contentType, reported, attempt, leaving) {
+		let finished = false;
+		const fail = (retryable) => {
+			if (finished) {
+				return;
+			}
+			finished = true;
+
+			if (retryable && attempt === 0 && !leaving) {
+				setTimeout(() => {
+					this.postPart(payload, contentType, reported, 1, leaving);
+				}, UPLOAD_RETRY_DELAY_MS);
+				return;
+			}
+
+			this.failedUploads += reported + 1;
+		};
+
+		try {
+			const http = new XMLHttpRequest();
+			http.open("POST", Session.getInstance().apiUrl + "/sdk/replays");
+			http.setRequestHeader("Content-Type", contentType);
+			Session.getInstance().injectSession(http);
+
+			http.onload = () => {
+				if (finished) {
+					return;
+				}
+
+				const status = http.status;
+				let response = null;
+				try {
+					response = JSON.parse(http.responseText);
+				} catch (e) {}
+
+				if (status >= 200 && status < 300 && response && (response.recording_status === "ok" || response.skipped)) {
+					finished = true;
+					if (response.skipped && (response.reason === "rules_not_matched" || response.reason === "ceiling_reached")) {
+						this.stop();
+					}
+					return;
+				}
+
+				fail(status === 0 || status >= 500);
+			};
+			http.onerror = () => fail(true);
+			http.ontimeout = () => fail(true);
+			http.onabort = () => {
+				finished = true;
+			};
+
+			http.send(payload);
+		} catch (error) {
+			fail(false);
+		}
 	}
 }
 

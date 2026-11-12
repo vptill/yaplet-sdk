@@ -5,6 +5,9 @@ export default class ConsoleLogManager {
   disabled = false;
   originalConsoleLog;
   logMaxLength = 500;
+  // Running total of ERROR entries for this page load (never reset, never capped).
+  // Session replays count errors per part as the difference between two readings.
+  errorCount = 0;
 
   // ConsoleLogManager singleton
   static instance;
@@ -42,6 +45,10 @@ export default class ConsoleLogManager {
   addLog(message, logLevel = "INFO") {
     if (!message || message.length <= 0) {
       return;
+    }
+
+    if (logLevel === "ERROR") {
+      this.errorCount++;
     }
 
     this.logArray.push({
