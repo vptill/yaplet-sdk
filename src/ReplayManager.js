@@ -19,6 +19,10 @@ const RAGE_CLICK_THRESHOLD = 3;
 const RAGE_CLICK_GRID_SIZE = 40;
 const MAX_URL_HISTORY = 20;
 const JOURNEY_STATE_KEY = "yaplet-replay-journey";
+// Parts this tab sent and has not heard back about yet, so the next page load in the tab can count the ones whose page
+// closed or reloaded before the answer came.
+const PENDING_PARTS_KEY = "yaplet-replay-pending";
+const MAX_PENDING_PARTS = 50;
 const JOURNEY_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const IDLE_THRESHOLD_MS = 30000;
 // Stand-in for requestAnimationFrame when the page is not being painted (it never fires then).
@@ -70,6 +74,15 @@ export default class ReplayManager {
 	partHadAction = false;
 	firstPartSent = false; // per page load: the page's first part is always sent
 	failedUploads = 0; // parts finally lost since the last report, sent with the next part
+	// Sent with the next part like failedUploads, to tell apart the losses it does not see: parts the server answered
+	// without storing them (a "skipped" answer other than the deliberate stops), and parts whose upload never got an
+	// answer (cut off, or left unanswered by an earlier page load of this tab that closed or reloaded first).
+	refusedUploads = 0;
+	unfinishedUploads = 0;
+	// Part number → the counts it carried, for parts sent from this page load and not answered yet (not the parts sent
+	// when leaving the page: those rarely get their answer, so they would always look unfinished).
+	pendingParts = new Map();
+	pendingChecked = false; // the earlier page load's unanswered parts are counted once per page load
 	consoleErrorBase = 0;
 	customEventBase = 0;
 	lastPointerX = null;
@@ -478,6 +491,57 @@ export default class ReplayManager {
 
 		this.navigationType = this.getNavigationType();
 		this.persistJourneyState(false);
+		this.takeUnansweredParts();
+	}
+
+	/**
+	 * Once per page load: the parts an earlier page load of this tab sent in this visit and never heard back about (the
+	 * page closed or reloaded first) are counted as unfinished, with the counts they carried.
+	 */
+	takeUnansweredParts() {
+		if (this.pendingChecked) {
+			return;
+		}
+		this.pendingChecked = true;
+		try {
+			const raw = sessionStorage.getItem(PENDING_PARTS_KEY);
+			sessionStorage.removeItem(PENDING_PARTS_KEY);
+			if (!raw) {
+				return;
+			}
+			const left = JSON.parse(raw);
+			if (!left || left.journeyId !== this.journeyId || !Array.isArray(left.parts)) {
+				return;
+			}
+			const parts = left.parts.slice(0, MAX_PENDING_PARTS);
+			for (let i = 0; i < parts.length; i++) {
+				const carried = parts[i] && parts[i][1];
+				this.unfinishedUploads += 1;
+				this.addCarried(carried);
+			}
+		} catch (error) {}
+	}
+
+	/** Keeps this page load's unanswered parts in the tab (see takeUnansweredParts). */
+	persistPendingParts() {
+		try {
+			if (this.pendingParts.size === 0) {
+				sessionStorage.removeItem(PENDING_PARTS_KEY);
+				return;
+			}
+			const parts = Array.from(this.pendingParts.entries()).slice(-MAX_PENDING_PARTS);
+			sessionStorage.setItem(PENDING_PARTS_KEY, JSON.stringify({ journeyId: this.journeyId, parts }));
+		} catch (error) {}
+	}
+
+	/** The loss counts a lost part was carrying go back, to be sent with the next part. */
+	addCarried(carried) {
+		if (!carried || typeof carried !== "object") {
+			return;
+		}
+		this.failedUploads += Math.max(0, Math.min(1000, Number(carried.failed) || 0));
+		this.refusedUploads += Math.max(0, Math.min(1000, Number(carried.refused) || 0));
+		this.unfinishedUploads += Math.max(0, Math.min(1000, Number(carried.unfinished) || 0));
 	}
 
 	handleVisibilityChange() {
@@ -699,9 +763,11 @@ export default class ReplayManager {
 			const nextSegmentIndex = this.journeySegmentIndex + 1;
 
 			// Lost parts are reported once, with the next part that is sent.
-			const reported = this.failedUploads;
+			const reported = { failed: this.failedUploads, refused: this.refusedUploads, unfinished: this.unfinishedUploads };
 			const signalSummary = this.buildSignalSummary(replayData);
-			signalSummary.failedUploads = reported;
+			signalSummary.failedUploads = reported.failed;
+			signalSummary.refusedUploads = reported.refused;
+			signalSummary.unfinishedUploads = reported.unfinished;
 
 			const text = JSON.stringify({
 				clientReplayId,
@@ -720,6 +786,8 @@ export default class ReplayManager {
 			// The part number advances whatever happens to the upload: a lost part shows as a
 			// missing number in the visit.
 			this.failedUploads = 0;
+			this.refusedUploads = 0;
+			this.unfinishedUploads = 0;
 			this.firstPartSent = true;
 			this.journeySegmentIndex = nextSegmentIndex;
 			this.previousReplayId = clientReplayId;
@@ -728,12 +796,16 @@ export default class ReplayManager {
 
 			// Leaving the page: plain and at once — a closing page does not wait for packing.
 			const leaving = reason === "page_hide" || reason === "before_unload";
+			if (!leaving) {
+				this.pendingParts.set(nextSegmentIndex, reported);
+				this.persistPendingParts();
+			}
 			if (leaving || typeof CompressionStream !== "function") {
-				this.postPart(text, JSON_CONTENT_TYPE, reported, 0, leaving);
+				this.postPart(text, JSON_CONTENT_TYPE, reported, 0, leaving, nextSegmentIndex);
 				return;
 			}
 
-			this.packAndPost(text, reported);
+			this.packAndPost(text, reported, nextSegmentIndex);
 		} catch (error) {}
 	}
 
@@ -741,35 +813,48 @@ export default class ReplayManager {
 	 * Sends the part gzipped (the same JSON text, packed in the browser). If packing fails,
 	 * the plain text goes instead.
 	 */
-	packAndPost(text, reported) {
+	packAndPost(text, reported, partNumber) {
 		let packing;
 		try {
 			packing = new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).blob();
 		} catch (error) {
-			this.postPart(text, JSON_CONTENT_TYPE, reported, 0, false);
+			this.postPart(text, JSON_CONTENT_TYPE, reported, 0, false, partNumber);
 			return;
 		}
 
 		packing.then(
 			(blob) => {
-				this.postPart(blob, GZIP_CONTENT_TYPE, reported, 0, false);
+				this.postPart(blob, GZIP_CONTENT_TYPE, reported, 0, false, partNumber);
 			},
 			() => {
-				this.postPart(text, JSON_CONTENT_TYPE, reported, 0, false);
+				this.postPart(text, JSON_CONTENT_TYPE, reported, 0, false, partNumber);
 			},
 		);
 	}
 
 	/**
-	 * Uploads one part and checks the answer. Stored ("ok") or deliberately not stored
-	 * ("skipped") is success. No answer, a server error or "busy" (503) is retried once,
-	 * 5 s later, with the same body (same clientReplayId and segmentIndex — the server's
-	 * upsert makes a duplicate harmless); never when leaving the page, and never for 429,
-	 * 413, 400, 401 or 404. A part finally lost is added to failedUploads, together with
-	 * the earlier losses it was carrying (`reported`).
+	 * Uploads one part and checks the answer. Stored ("ok") is success; so are the deliberate
+	 * stops ("skipped" with rules_not_matched or ceiling_reached), after which recording stops.
+	 * Any other "skipped" answer stored nothing: counted in refusedUploads. No answer, a server
+	 * error or "busy" (503) is retried once, 5 s later, with the same body (same clientReplayId
+	 * and segmentIndex — the server's upsert makes a duplicate harmless); never when leaving the
+	 * page, and never for 429, 413, 400, 401 or 404. A part finally lost is added to
+	 * failedUploads; an upload cut off without an answer to unfinishedUploads. Either way the
+	 * earlier losses the part was carrying (`reported`) go back to be sent again.
 	 */
-	postPart(payload, contentType, reported, attempt, leaving) {
+	postPart(payload, contentType, reported, attempt, leaving, partNumber) {
 		let finished = false;
+		// The part has its answer (or is given up on): it is no longer waiting.
+		const settle = () => {
+			if (!leaving && this.pendingParts.delete(partNumber)) {
+				this.persistPendingParts();
+			}
+		};
+		const lost = (kind) => {
+			this.addCarried(reported);
+			this[kind] += 1;
+			settle();
+		};
 		const fail = (retryable) => {
 			if (finished) {
 				return;
@@ -778,12 +863,12 @@ export default class ReplayManager {
 
 			if (retryable && attempt === 0 && !leaving) {
 				setTimeout(() => {
-					this.postPart(payload, contentType, reported, 1, leaving);
+					this.postPart(payload, contentType, reported, 1, leaving, partNumber);
 				}, UPLOAD_RETRY_DELAY_MS);
 				return;
 			}
 
-			this.failedUploads += reported + 1;
+			lost("failedUploads");
 		};
 
 		try {
@@ -806,7 +891,12 @@ export default class ReplayManager {
 				if (status >= 200 && status < 300 && response && (response.recording_status === "ok" || response.skipped)) {
 					finished = true;
 					if (response.skipped && (response.reason === "rules_not_matched" || response.reason === "ceiling_reached")) {
+						settle();
 						this.stop();
+					} else if (response.skipped) {
+						lost("refusedUploads");
+					} else {
+						settle();
 					}
 					return;
 				}
@@ -816,7 +906,11 @@ export default class ReplayManager {
 			http.onerror = () => fail(true);
 			http.ontimeout = () => fail(true);
 			http.onabort = () => {
+				if (finished) {
+					return;
+				}
 				finished = true;
+				lost("unfinishedUploads");
 			};
 
 			http.send(payload);
