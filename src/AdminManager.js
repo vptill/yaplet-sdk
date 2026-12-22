@@ -1,5 +1,9 @@
 import AdminHelper from "./AdminHelper";
 
+// The dashboards that may open the tour builder. The origin of `frameUrl` is trusted too, so a site
+// that called setAdminUrl() (local development) accepts that dashboard.
+const DASHBOARD_ORIGINS = ["https://yaplet.com", "https://yaplet.hu"];
+
 export default class AdminManager {
 	libraryInstance = null;
 	lastUrl = undefined;
@@ -122,6 +126,35 @@ export default class AdminManager {
 		}
 	}
 
+	isTrustedOrigin(origin) {
+		if (DASHBOARD_ORIGINS.includes(origin)) {
+			return true;
+		}
+		try {
+			return !!origin && origin === new URL(this.frameUrl).origin;
+		} catch (e) {
+			return false;
+		}
+	}
+
+	/**
+	 * This listener runs for every visitor of every customer site, and its messages can click elements
+	 * on the page. Only two windows may send any: the dashboard that opened this page ("opener") and
+	 * the builder frame we injected ("builder"). Anything else gets null and is ignored.
+	 */
+	getMessageSender(event) {
+		if (!event.source || !this.isTrustedOrigin(event.origin)) {
+			return null;
+		}
+		if (this.yapletFrame && event.source === this.yapletFrame.contentWindow) {
+			return "builder";
+		}
+		if (event.source === window.opener) {
+			return "opener";
+		}
+		return null;
+	}
+
 	start() {
 		if (typeof window === "undefined") {
 			return;
@@ -135,13 +168,14 @@ export default class AdminManager {
 
 		// Add window message listener.
 		window.addEventListener("message", (event) => {
-			if (!event.origin /*|| !event.origin === "https://yaplet.com"*/) {
+			const sender = self.getMessageSender(event);
+			if (!sender) {
 				return;
 			}
 
 			try {
 				const data = JSON.parse(event.data);
-				if (data.type === "admin") {
+				if (data.type === "admin" && sender === "opener") {
 					if (data.name === "load") {
 						self.configData = data.data;
 						self.initAdminHelper();
@@ -156,7 +190,9 @@ export default class AdminManager {
 					}
 				}
 
-				if (data.type === "tourbuilder") {
+				// The dashboard itself sends one builder message, "loaddata" (it makes us hand the tour to the
+				// frame). Every other builder message comes from the frame.
+				if (data.type === "tourbuilder" && (sender === "builder" || data.name === "loaddata")) {
 					if (data.name === "loaddata") {
 						this.sendMessageToTourBuilder({
 							name: "data",

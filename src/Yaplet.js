@@ -222,15 +222,19 @@ class Yaplet {
 		const continueInit = () => {
 			StreamedEvent.getInstance().start();
 
-			// Listen for visitor ID requests from the dashboard (popup test setup)
+			// Listen for visitor ID requests from the dashboard (popup test setup). Only the dashboard gets an answer:
+			// any website can open or embed this page and ask.
 			window.addEventListener("message", (event) => {
-				if (event.data?.type === "yaplet-get-visitor-id") {
+				if (
+					event.data?.type === "yaplet-get-visitor-id" &&
+					AdminManager.getInstance().isTrustedOrigin(event.origin)
+				) {
 					const session = Session.getInstance().getSession();
 					if (session?.yapletId && event.source) {
 						event.source.postMessage({
 							type: "yaplet-visitor-id",
 							visitorId: session.yapletId,
-						}, event.origin || "*");
+						}, event.origin);
 					}
 				}
 			});
