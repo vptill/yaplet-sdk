@@ -5,12 +5,13 @@ import MetaDataManager from "./MetaDataManager";
 import NotificationManager from "./NotificationManager";
 import Session from "./Session";
 import { dataParser } from "./Helper";
+import { SALES_EVENTS } from "./SalesSignals";
 
 export default class StreamedEvent {
 	eventArray = [];
 	streamedEventArray = [];
 	eventMaxLength = 500;
-	// Running total of custom events (everything except sessionStart / pageView / rageClick)
+	// Running total of custom events (everything except sessionStart / pageView / rageClick and our own sales signals)
 	// for this page load; session replays count them per part as a difference of two readings.
 	customEventTotal = 0;
 	errorCount = 0;
@@ -344,7 +345,7 @@ export default class StreamedEvent {
 		this.eventArray.push(log);
 		this.streamedEventArray.push(log);
 
-		if (name && ["sessionStart", "pageView", "rageClick"].indexOf(name) === -1) {
+		if (name && ["sessionStart", "pageView", "rageClick", ...SALES_EVENTS].indexOf(name) === -1) {
 			this.customEventTotal++;
 		}
 
@@ -523,7 +524,8 @@ export default class StreamedEvent {
 			}
 		};
 
-		http.send(JSON.stringify({}));
+		// Whether the chat is open right now: a message that was waiting is not pushed into it.
+		http.send(JSON.stringify({ opened: FrameManager.getInstance().isOpened() }));
 	}
 
 	stopHeartbeat() {

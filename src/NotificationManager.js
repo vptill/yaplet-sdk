@@ -8,6 +8,8 @@ import EventManager from "./EventManager";
 import { loadFromYapletCache, saveToYapletCache } from "./Helper";
 import { loadIcon, mascotSvg, calculateContrast } from "./UI";
 import { getYaplet } from "./YapletRuntime";
+import StreamedEvent from "./StreamedEvent";
+import { MESSAGE_CLOSED_EVENT } from "./SalesSignals";
 
 // Local copies of the helpers in Tours.js: importing Tours.js here would pull the whole tour
 // engine out of its lazily loaded chunk into the main bundle.
@@ -468,6 +470,10 @@ export default class NotificationManager {
 		this.notifications = this.notifications.filter((n) => n !== notification);
 		saveToYapletCache(this.unreadNotificationsKey, this.notifications);
 		this.renderNotifications();
+		// Yaplet spoke first and the visitor closed it: the server then stays quiet for the rest of the visit.
+		if (notification?.payload?.sales?.id) {
+			StreamedEvent.getInstance().logEvent(MESSAGE_CLOSED_EVENT, { id: notification.payload.sales.id });
+		}
 	}
 
 	scheduleTuck(delay) {

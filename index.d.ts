@@ -36,6 +36,21 @@ export namespace Yaplet {
      */
     function logEvent(name: string, data?: any): void;
     function trackEvent(name: string, data?: any): void;
+    /**
+     * Tell Yaplet what is in the visitor's cart. Call it when the cart changes; an empty `items` empties it.
+     * On Shopify this happens by itself.
+     */
+    function setCart(cart: {
+      items: { title: string; quantity?: number; price?: number; url?: string }[];
+      value?: number;
+      currency?: string;
+    }): void;
+    /** Tell Yaplet about a finished order, on the thank-you page. The same order id counts once. */
+    function trackOrder(order: {
+      orderId: string | number;
+      value?: number;
+      currency?: string;
+    }): void;
     function setAppBuildNumber(buildNumber: string): void;
     function setAppVersionCode(versionCode: string): void;
     function setStyles(

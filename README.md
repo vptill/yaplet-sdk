@@ -92,6 +92,7 @@ The complete, authoritative signatures live in [`index.d.ts`](./index.d.ts). Gro
   `sendSilentCrashReport()`, `sendSilentCrashReportWithFormData()`.
 - **Product tours:** `startProductTour()`, `startProductTourWithConfig()`,
   `checkForTourResume()`.
+- **Shop:** `setCart()`, `trackOrder()`.
 - **Events:** `trackEvent()`, `on()`, `log()`. *(`logEvent()` is a deprecated alias of
   `trackEvent()`.)*
 - **Network / replay:** `startNetworkLogger()`, `setNetworkLogsBlacklist()`,
