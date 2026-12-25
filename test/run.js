@@ -1,5 +1,5 @@
 /**
- * Test-net runner. Runs the three guards and exits nonzero if any fails.
+ * Test-net runner. Runs the four guards and exits nonzero if any fails.
  * This is what `npm test` invokes.
  *
  *   node test/run.js            # check
@@ -16,6 +16,7 @@
  *                        against a recorded transcript. The behavioral gate.
  *   3. sales-signals   — carts, orders and shop events the SDK reports, and that
  *                        it leaves the page's dataLayer alone unless told.
+ *   4. signup-forms    — when a sign-up form shows, what it sends, keyboard and labels.
  *
  * Whether the bundle compiles at all is answered by `npm run build`, which you
  * run before publishing anyway — there is no separate build guard.
@@ -27,19 +28,23 @@ const update = process.argv.includes("--update");
 const surface = require("./api-surface");
 const effects = require("./golden-effects");
 const sales = require("./sales-signals");
+const forms = require("./signup-forms");
 
 (async () => {
   const results = [];
   console.log(`\n=== Yaplet SDK test net ${update ? "(UPDATE baselines)" : "(check)"} ===\n`);
 
-  console.log("[1/3] api-surface");
+  console.log("[1/4] api-surface");
   results.push(["api-surface", await Promise.resolve(surface.run())]);
 
-  console.log("\n[2/3] golden-effects");
+  console.log("\n[2/4] golden-effects");
   results.push(["golden-effects", await effects.run()]);
 
-  console.log("\n[3/3] sales-signals");
+  console.log("\n[3/4] sales-signals");
   results.push(["sales-signals", await sales.run()]);
+
+  console.log("\n[4/4] signup-forms");
+  results.push(["signup-forms", await forms.run()]);
 
   console.log("\n=== summary ===");
   let allOk = true;

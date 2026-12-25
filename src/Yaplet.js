@@ -4,7 +4,7 @@ import { dataParser, fixHeight, runFunctionWhenDomIsReady } from "./Helper";
 import Session from "./Session";
 import StreamedEvent from "./StreamedEvent";
 import SalesSignals from "./SalesSignals";
-import ConfigManager from "./ConfigManager";
+import ConfigManager, { updateSignupForms } from "./ConfigManager";
 import Feedback from "./Feedback";
 import FrameManager from "./FrameManager";
 import MetaDataManager from "./MetaDataManager";
@@ -381,6 +381,7 @@ class Yaplet {
 	 */
 	static destroy() {
 		SalesSignals.getInstance().stop();
+		updateSignupForms(null);
 		const ReplayRecorder = ModuleRegistry.get("ReplayRecorder");
 		const ReplayManager = ModuleRegistry.get("ReplayManager");
 		if (ReplayManager) {

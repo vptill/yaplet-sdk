@@ -1,3 +1,4 @@
+import { withoutMailMark } from "./RuleEvaluator";
 import { getYapletInstance } from "./YapletRuntime";
 import BannerManager from "./BannerManager";
 import FrameManager from "./FrameManager";
@@ -276,34 +277,35 @@ export default class StreamedEvent {
 					const pageQuery = bannerData?.trigger.pageQuery.children[0].value;
 					const pageQueryValue = pageQuery[1];
 					const operator = pageQuery[0];
+					const pageUrl = withoutMailMark(currentUrl);
 					let isValid = false;
 					switch (operator) {
 						case "is":
-							isValid = currentUrl === pageQueryValue;
+							isValid = pageUrl === pageQueryValue;
 							break;
 						case "isNot":
-							isValid = currentUrl !== pageQueryValue;
+							isValid = pageUrl !== pageQueryValue;
 							break;
 						case "contains":
-							isValid = currentUrl.includes(pageQueryValue);
+							isValid = pageUrl.includes(pageQueryValue);
 							break;
 						case "doesNotContain":
-							isValid = !currentUrl.includes(pageQueryValue);
+							isValid = !pageUrl.includes(pageQueryValue);
 							break;
 						case "startsWith":
-							isValid = currentUrl.startsWith(pageQueryValue);
+							isValid = pageUrl.startsWith(pageQueryValue);
 							break;
 						case "endsWith":
-							isValid = currentUrl.endsWith(pageQueryValue);
+							isValid = pageUrl.endsWith(pageQueryValue);
 							break;
 						case "glob": {
 							const pattern = new RegExp("^" + pageQueryValue.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$", "i");
-							isValid = pattern.test(currentUrl);
+							isValid = pattern.test(pageUrl);
 							break;
 						}
 						case "regex": {
 							try {
-								isValid = new RegExp(pageQueryValue, "i").test(currentUrl);
+								isValid = new RegExp(pageQueryValue, "i").test(pageUrl);
 							} catch {
 								isValid = false;
 							}
