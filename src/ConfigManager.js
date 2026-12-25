@@ -17,6 +17,20 @@ const parseIntWithDefault = (val, def) => {
   return parsed;
 };
 
+// The brand's sign-up forms are drawn by their own small file, asked for only when a form is switched on.
+let signupForms = null;
+export const updateSignupForms = (forms) => {
+  if (!signupForms && !(forms && forms.list && forms.list.length > 0)) {
+    return;
+  }
+  signupForms = signupForms || import(/* webpackChunkName: "signup-forms" */ "./SignupForms");
+  signupForms
+    .then((chunk) => chunk.default.getInstance().update(forms))
+    .catch(() => {
+      signupForms = null;
+    });
+};
+
 export default class ConfigManager {
   flowConfig = null;
   flowConfigOverride = {};
@@ -81,7 +95,7 @@ export default class ConfigManager {
       const configToApply = cachedConfig.flowConfig
         ? cachedConfig
         : { flowConfig: cachedConfig };
-      this.applyConfig(configToApply);
+      this.applyConfig(configToApply, true);
       // Stale-while-revalidate: cached config painted instantly above; now fetch
       // fresh in the background so dashboard changes (colors, position, etc.)
       // propagate on the next page load instead of being pinned forever in
@@ -178,8 +192,9 @@ export default class ConfigManager {
   /**
    * Applies the Yaplet config.
    * @param {*} config
+   * @param {boolean} fromCache kept from an earlier page: what is in it may have been switched off since
    */
-  applyConfig(config) {
+  applyConfig(config, fromCache = false) {
     try {
       const flowConfig = { ...config.flowConfig, ...this.flowConfigOverride };
       this.flowConfig = flowConfig;
@@ -200,6 +215,9 @@ export default class ConfigManager {
       // Only the server's word counts here, not setFlowConfig: off unless the brand's sales settings switched it on
       // (the fresh config may switch it off again).
       SalesSignals.getInstance().updateFromConfig(config.flowConfig);
+      if (!fromCache && config.flowConfig) {
+        updateSignupForms(config.flowConfig.signupForms);
+      }
 
       if (flowConfig.enableNetworkLogs) {
         NetworkIntercepter.getInstance().start();

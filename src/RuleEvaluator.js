@@ -30,8 +30,16 @@ export function evaluateQueryTreeSync(query, conditionEvaluator) {
  * Compare a field value against an operator and expected value.
  * Ported from conditionInterpreter.ts — covers all page rule operators.
  */
+/** A page's address without the mark of a newsletter link, which is not part of the page (frontend: shared/utils/newsletter/mailLink.ts). */
+export function withoutMailMark(address) {
+	return typeof address === "string"
+		? address.replace(/([?&])ypl_mail=[0-9a-f-]{36}(&|(?=#)|$)/i, (all, before, after) => (after === "&" ? before : ""))
+		: address;
+}
+
 export function compareValues(fieldValue, operator, value) {
 	try {
+		fieldValue = withoutMailMark(fieldValue);
 		const isInvalid = (val) => val === null || val === undefined || val === "";
 
 		switch (operator) {
@@ -89,7 +97,7 @@ export function evaluatePageRules(pageQuery, currentUrl) {
 	return evaluateQueryTreeSync(pageQuery, (rule) => {
 		try {
 			const [operator, value] = rule.value || [];
-			let actualUrl = typeof currentUrl === "string" ? stripTrailingSlash(currentUrl) : currentUrl;
+			let actualUrl = typeof currentUrl === "string" ? stripTrailingSlash(withoutMailMark(currentUrl)) : currentUrl;
 			let compareValue = typeof value === "string" ? stripTrailingSlash(value) : value;
 			return compareValues(actualUrl, operator, compareValue) || false;
 		} catch {
