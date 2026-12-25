@@ -3,6 +3,7 @@ import NetworkIntercepter from "./NetworkIntercepter";
 import { dataParser, fixHeight, runFunctionWhenDomIsReady } from "./Helper";
 import Session from "./Session";
 import StreamedEvent from "./StreamedEvent";
+import SalesSignals from "./SalesSignals";
 import ConfigManager from "./ConfigManager";
 import Feedback from "./Feedback";
 import FrameManager from "./FrameManager";
@@ -379,6 +380,7 @@ class Yaplet {
 	 * @returns
 	 */
 	static destroy() {
+		SalesSignals.getInstance().stop();
 		const ReplayRecorder = ModuleRegistry.get("ReplayRecorder");
 		const ReplayManager = ModuleRegistry.get("ReplayManager");
 		if (ReplayManager) {
@@ -534,6 +536,23 @@ class Yaplet {
 	 */
 	static trackEvent(name, data) {
 		StreamedEvent.getInstance().logEvent(name, data);
+	}
+
+	/**
+	 * Tell Yaplet what is in the visitor's cart. Call it when the cart changes; an empty `items` empties it.
+	 * On Shopify this happens by itself.
+	 * @param {{ items: { title: string, quantity?: number, price?: number, url?: string }[], value?: number, currency?: string }} cart
+	 */
+	static setCart(cart) {
+		SalesSignals.getInstance().setCart(cart);
+	}
+
+	/**
+	 * Tell Yaplet about a finished order, on the thank-you page. The same order id counts once.
+	 * @param {{ orderId: string | number, value?: number, currency?: string }} order
+	 */
+	static trackOrder(order) {
+		SalesSignals.getInstance().trackOrder(order);
 	}
 
 	/**

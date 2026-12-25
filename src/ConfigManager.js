@@ -6,6 +6,7 @@ import NetworkIntercepter from "./NetworkIntercepter";
 import Session from "./Session";
 import NotificationManager from "./NotificationManager";
 import ModuleRegistry from "./ModuleRegistry";
+import SalesSignals from "./SalesSignals";
 import { getYaplet } from "./YapletRuntime";
 
 const parseIntWithDefault = (val, def) => {
@@ -195,6 +196,10 @@ export default class ConfigManager {
       if (ReplayManager) {
         ReplayManager.getInstance().updateFromConfig(flowConfig);
       }
+
+      // Only the server's word counts here, not setFlowConfig: off unless the brand's sales settings switched it on
+      // (the fresh config may switch it off again).
+      SalesSignals.getInstance().updateFromConfig(config.flowConfig);
 
       if (flowConfig.enableNetworkLogs) {
         NetworkIntercepter.getInstance().start();
